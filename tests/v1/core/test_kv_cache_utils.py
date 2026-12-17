@@ -2321,6 +2321,63 @@ def test_prefix_match_unit_allows_supported_and_fallback_unset(
     assert (scheduler_bs, hash_bs, hit_align) == expected
 
 
+def test_prefix_match_unit_allows_dflash_sliding_window_hybrid():
+    """Hybrid Mamba + FullAttention + DFlashSlidingWindowManager accepts a fine
+    prefix_match_unit instead of falling back to the coarse scheduler block."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+        FullAttentionManager,
+    )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=1664,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                FullAttentionManager.config(),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=1664,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+            new_kv_cache_group(
+                ["dflash"],
+                AttentionSpec(
+                    block_size=1664,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                DFlashSlidingWindowManager.config(
+                    sliding_window=2048, num_speculative_tokens=7
+                ),
+            ),
+        ],
+    )
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=True, prefix_match_unit=64)
+    )
+    scheduler_bs, hash_bs = kv_cache_utils.resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    hit_align = kv_cache_utils.resolve_cache_hit_alignment_tokens(
+        kv_cache_config, vllm_config, scheduler_bs, hash_bs
+    )
+    assert (scheduler_bs, hash_bs, hit_align) == (1664, 64, 64)
+
+
 def _swa_mla_spec(head_size=576):
     return MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=head_size, dtype=torch.float32

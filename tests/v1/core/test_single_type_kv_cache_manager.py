@@ -625,6 +625,114 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
     assert hit_length == 36
 
 
+def test_dflash_window_fine_grained_prefix_match_unit_partial_tail():
+    """Fine-grained prefix_match_unit (< block_size) caches and matches partial
+    tail blocks inside DFlashSlidingWindowManager and survives early free."""
+    assert DFlashSlidingWindowManager.supports_fine_grained_hash_lookup is True
+    block_size = 16
+    hash_block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=32,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+    )
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    layer = DFlashSlidingWindowManager.layer_config(
+        spec,
+        sliding_window=8,
+        num_speculative_tokens=3,
+    )
+    manager = get_sliding_window_manager(layer, block_pool)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(hash_block_size, sha256)
+
+    req1 = Request(
+        request_id="r1",
+        prompt_token_ids=list(range(44)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    manager.allocate_new_blocks("r1", 44, 44)
+    manager.cache_blocks(req1, 44, replay_boundaries=[43])
+    manager.free("r1")
+
+    req2 = Request(
+        request_id="r2",
+        prompt_token_ids=list(range(44)) + [999, 998, 997, 996],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    (hit_blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=req2.block_hashes,
+        max_length=44,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=layer.manager_config,
+        alignment_tokens=hash_block_size,
+        num_request_tokens=48,
+    )
+    # get_reusable_prefix_length(44, lookahead=0, alignment=4) == 40
+    # (2 full 16-token blocks + 8-token partial tail).
+    assert hit_length == 40
+    assert len(hit_blocks) == 3 and not hit_blocks[-1].is_null
+
+    cached_tail_id = hit_blocks[-1].block_id
+    manager.add_local_computed_blocks("r2", hit_blocks, hit_length, 48)
+    manager.allocate_new_blocks("r2", 48, 48)
+    # CoW must preserve the cached partial tail block instead of mutating it in place.
+    assert manager.req_to_blocks["r2"][2].block_id != cached_tail_id
+    # Mid-turn abort of r2 must not evict or corrupt r1's cached partial tail.
+    manager.free("r2")
+
+    (hit_blocks_after,), hit_length_after = (
+        DFlashSlidingWindowManager.find_longest_cache_hit(
+            block_hashes=req2.block_hashes,
+            max_length=44,
+            kv_cache_group_ids=[0],
+            block_pool=block_pool,
+            block_size=block_size,
+            manager_config=layer.manager_config,
+            alignment_tokens=hash_block_size,
+            num_request_tokens=48,
+        )
+    )
+    assert hit_length_after == 40
+    assert hit_blocks_after[-1].block_id == cached_tail_id
+    # Early-window all-null case: request extends far past prefix, so no draft
+    # blocks are retained.
+    (null_blocks,), null_hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=req2.block_hashes,
+        max_length=44,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=layer.manager_config,
+        alignment_tokens=hash_block_size,
+        num_request_tokens=80,
+    )
+    assert null_hit_length == 44
+    assert len(null_blocks) == 3 and all(b.is_null for b in null_blocks)
+    # reachable_block_mask must include the partial tail block (block 2).
+    mask = DFlashSlidingWindowManager.reachable_block_mask(
+        start_block=0,
+        end_block=3,
+        alignment_tokens=hash_block_size,
+        block_size=block_size,
+        manager_config=layer.manager_config,
+        retention_interval=0,
+        reachable_boundaries=[43],
+    )
+    assert mask == [False, False, True]
+
+
 @pytest.mark.parametrize("num_external_tokens", [40, 41, 43])
 def test_dflash_window_load_holds_only_the_window(num_external_tokens):
     """A KV-connector load has no drafts in flight, so it holds the same blocks

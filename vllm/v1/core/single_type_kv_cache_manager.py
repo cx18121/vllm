@@ -1672,9 +1672,23 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     token, and everything from `h` on is recomputed.
     """
 
+    supports_fine_grained_hash_lookup: ClassVar[bool] = True
+
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+
+    def _has_partial_local_hit(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        return (
+            super()._has_partial_local_hit(
+                new_computed_blocks, num_local_computed_tokens
+            )
+            and not new_computed_blocks[-1].is_null
+        )
 
     @classmethod
     def find_longest_cache_hit(
@@ -1697,7 +1711,10 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         """
         assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
         assert dcp_world_size == 1
-        assert alignment_tokens % block_size == 0
+        fine_grained = (
+            alignment_tokens < block_size and block_size % alignment_tokens == 0
+        )
+        assert fine_grained or alignment_tokens % block_size == 0
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
@@ -1705,23 +1722,63 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
+        if fine_grained:
+            assert isinstance(block_hashes, Sequence)
+            full_block_hashes: BlockHashList = BlockHashListWithBlockSize(
+                block_hashes, alignment_tokens, block_size
+            )
+        else:
+            full_block_hashes = block_hashes
         if num_request_tokens is None:
             num_request_tokens = max_length
-        max_num_blocks = max_length // block_size
         num_retained_tokens = cls.sliding_window_reach(manager_config)
         first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
+        if fine_grained and first_block * block_size >= max_length:
+            hit_length = max_length - (max_length % alignment_tokens)
+            num_hit_blocks = cdiv(hit_length, block_size)
+            computed_blocks = tuple(
+                [block_pool.null_block] * num_hit_blocks for _ in kv_cache_group_ids
+            )
+            return computed_blocks, hit_length
+        max_num_blocks = max_length // block_size
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )
         num_blocks = min(first_block, max_num_blocks)
         while num_blocks < max_num_blocks and (
             cached_block := block_pool.get_cached_block(
-                block_hashes[num_blocks], kv_cache_group_ids
+                full_block_hashes[num_blocks], kv_cache_group_ids
             )
         ):
             for computed, cached in zip(computed_blocks, cached_block):
                 computed[num_blocks] = cached
             num_blocks += 1
+        if fine_grained:
+            assert isinstance(block_hashes, Sequence)
+            hit_length = num_blocks * block_size
+            scale_factor = block_size // alignment_tokens
+            first_partial_idx = num_blocks * scale_factor
+            max_partial_idx = min(
+                first_partial_idx + scale_factor - 1,
+                max_length // alignment_tokens,
+                len(block_hashes),
+            )
+            for fine_idx in range(max_partial_idx - 1, first_partial_idx - 1, -1):
+                cached_tail = block_pool.get_cached_block(
+                    block_hashes[fine_idx], kv_cache_group_ids
+                )
+                if not cached_tail:
+                    continue
+                for computed, cached in zip(computed_blocks, cached_tail):
+                    del computed[num_blocks:]
+                    computed.append(cached)
+                hit_length = (fine_idx + 1) * alignment_tokens
+                break
+            hit_length -= hit_length % alignment_tokens
+            num_hit_blocks = cdiv(hit_length, block_size)
+            for computed in computed_blocks:
+                del computed[num_hit_blocks:]
+            return computed_blocks, hit_length
         num_blocks = (
             num_blocks
             * block_size
@@ -1731,6 +1788,56 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         for computed in computed_blocks:
             del computed[num_blocks:]
         return computed_blocks, num_blocks * block_size
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        super().cache_blocks(
+            request,
+            num_tokens,
+            retention_interval=retention_interval,
+            replay_boundaries=replay_boundaries,
+        )
+        if self.block_size == self.block_pool.hash_block_size:
+            return
+        self._cache_partial_tail_block(request, num_tokens)
+
+    def _cache_partial_tail_block(
+        self,
+        request: Request,
+        num_tokens: int,
+    ) -> None:
+        hash_block_size = self.block_pool.hash_block_size
+        boundary_tokens = min(
+            get_reusable_prefix_length(
+                request.num_prompt_tokens,
+                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+                alignment_tokens=hash_block_size,
+            ),
+            len(request.block_hashes) * hash_block_size,
+        )
+        if boundary_tokens <= 0 or boundary_tokens > num_tokens:
+            return
+        if boundary_tokens % self.block_size == 0:
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        block_idx = boundary_tokens // self.block_size
+        if block_idx >= len(blocks) or blocks[block_idx].is_null:
+            return
+        self.block_pool.cache_partial_block(
+            request=request,
+            block=blocks[block_idx],
+            num_tokens=boundary_tokens,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_size=self.block_size,
+        )
+        if not self.same_step_hits:
+            self.cached_block_ids_this_step.add(blocks[block_idx].block_id)
 
     @classmethod
     def reachable_block_mask(
@@ -1760,7 +1867,7 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
             first_read = max(boundary_tokens + 1 - num_retained_tokens, 0)
             for j in range(
                 max(start_block, first_read // block_size),
-                min(end_block, hit_tokens // block_size),
+                min(end_block, cdiv(hit_tokens, block_size)),
             ):
                 mask[j - start_block] = True
         return mask
